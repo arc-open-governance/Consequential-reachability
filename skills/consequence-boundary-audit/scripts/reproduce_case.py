@@ -6,6 +6,18 @@ pin below BEFORE extraction, runs the kit's single entry command, and
 writes a machine-readable reproduction report next to the kit's own
 results.json. Standard library only. Writes only inside --workdir.
 
+Every run extracts the verified archive into a NEW private directory
+under --workdir and executes only that fresh copy; a pre-existing kit
+directory is never reused, so a directory that someone prepared or
+modified beforehand cannot be run in place of the pinned kit. The kit is
+run with a timeout and a minimal environment (no inherited credentials or
+tokens). This is not a sandbox: the verified kit is Python standard
+library only and is expected to run offline, but the script does not
+block the operating system from granting it network or file access.
+Success is reported only when the run exits 0 AND a freshly written
+results.json carries a results digest equal to the frozen one; a missing
+or unparseable result is a failure, never a pass.
+
 Usage: reproduce_case.py [--workdir DIR] [--asset FILE]
   --asset FILE   use a local copy of the release asset instead of fetching
                  (its sha256 is still verified against the pin).
@@ -18,9 +30,11 @@ Exit 2 = usage / IO error.
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -36,6 +50,18 @@ KIT_TAG_COMMIT = "0eef0bd3fed6412b919e2efd097c3bddbb0533e2"
 EXPECTED_RESULTS_DIGEST = (
     "sha256:f40f78fb4a382a3c24207ac835f3db750479c0b1609d55fc75bc625d05f824b1"
 )
+
+
+KIT_RUN_TIMEOUT_SECONDS = 300
+
+
+def minimal_env():
+    """An environment with no inherited credentials, tokens or proxies."""
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C.UTF-8"}
+    for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
 
 
 def sha256_of(path):
@@ -82,24 +108,28 @@ def main(argv):
               "finding, do not run the contents.")
         return 1
 
-    # 3. Extract and run the kit's own entry command. The kit root is the
-    # tarball's own top-level directory — never assumed from the version.
+    # 3. Extract into a NEW private directory and run only that fresh copy.
+    # An existing directory is never reused: the pin above vouches for the
+    # archive, not for whatever might already be on disk.
+    run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=workdir))
     with tarfile.open(asset, "r:gz") as tf:
         top = tf.getnames()[0].split("/")[0]
-    kit_root = workdir / top
-    if kit_root.exists():
-        print(f"kit already extracted at {kit_root} (pin-verified asset)")
-    else:
-        with tarfile.open(asset, "r:gz") as tf:
-            tf.extractall(workdir, filter="data")
+        tf.extractall(run_dir, filter="data")
+    kit_root = run_dir / top
     runner = kit_root / "run_exam.py"
-    if not runner.is_file():
+    if not runner.is_file() or runner.is_symlink():
         print(f"ERROR: {runner} missing after extraction", file=sys.stderr)
         return 2
-    print(f"running: python3 run_exam.py  (in {kit_root})")
-    proc = subprocess.run(
-        [sys.executable, "run_exam.py"], cwd=kit_root,
-        capture_output=True, text=True)
+    print(f"running: python3 run_exam.py  (in fresh copy {kit_root})")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "run_exam.py"], cwd=kit_root,
+            env=minimal_env(), capture_output=True, text=True,
+            timeout=KIT_RUN_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        print(f"KIT RUN TIMED OUT after {KIT_RUN_TIMEOUT_SECONDS} seconds "
+              "and was stopped. Not a reproduction.", file=sys.stderr)
+        return 1
     sys.stdout.write(proc.stdout)
     if proc.stderr:
         sys.stderr.write(proc.stderr)
@@ -116,6 +146,7 @@ def main(argv):
             "asset_bytes": size,
             "pin_verified": True,
         },
+        "run_directory": str(run_dir),
         "kit_exit_code": proc.returncode,
         "results_json": str(results_path) if results_path.is_file() else None,
         "evidence_strength": (
@@ -123,15 +154,23 @@ def main(argv):
             "is evidence about the kit's frozen fixture semantics only; it "
             "is not evidence about any deployed system."
         ),
+        # Fail closed: true only when a fresh results.json carries the
+        # frozen digest. Absent or unreadable results leave this False.
+        "results_digest_matches_frozen": False,
     }
     if results_path.is_file():
-        results = json.loads(results_path.read_text(encoding="utf-8"))
-        report["results_digest"] = results.get("results_digest")
-        report["results_digest_matches_frozen"] = (
-            results.get("results_digest") == EXPECTED_RESULTS_DIGEST)
-        # Surface per-test outcomes without re-grading them.
-        tests = results.get("tests") or results.get("results") or {}
-        report["kit_reported_outcomes"] = tests
+        try:
+            results = json.loads(results_path.read_text(encoding="utf-8"))
+        except ValueError:
+            results = None
+            report["results_unparseable"] = True
+        if isinstance(results, dict):
+            report["results_digest"] = results.get("results_digest")
+            report["results_digest_matches_frozen"] = (
+                results.get("results_digest") == EXPECTED_RESULTS_DIGEST)
+            # Surface per-test outcomes without re-grading them.
+            tests = results.get("tests") or results.get("results") or {}
+            report["kit_reported_outcomes"] = tests
 
     report_path = workdir / "reproduction-report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n",
@@ -145,9 +184,13 @@ def main(argv):
               "see results.json and references/HANDOFF.md for how to "
               "submit a divergence.")
         return 1
-    if report.get("results_digest_matches_frozen") is False:
-        print("RESULTS DIGEST DIVERGES from the frozen expectation — "
-              "a finding; see references/HANDOFF.md.")
+    if results_path.is_file() is False:
+        print("NO results.json WAS PRODUCED — the run is not a reproduction; "
+              "report this as a finding.")
+        return 1
+    if report["results_digest_matches_frozen"] is not True:
+        print("RESULTS DIGEST MISSING OR DIVERGES from the frozen "
+              "expectation — a finding; see references/HANDOFF.md.")
         return 1
     print("REPRODUCED: every control matched its frozen expectation.")
     return 0

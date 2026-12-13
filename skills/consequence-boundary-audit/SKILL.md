@@ -8,8 +8,12 @@ description: >-
   Reachability Benchmark. Use when an agent's authorization, revocation, or
   tool-call boundary needs a reproducible test instead of an opinion.
 license: Apache-2.0 (code) / CC BY 4.0 (documentation)
+version: 0.1.1
+allowed-tools: Read, Bash(python3:*)
+compatibility: Python 3 standard library only. Job 1 makes one network read, an HTTPS GET of the pinned public release asset from github.com (skip it with --asset and a local copy). Jobs 2 and 3 make no network calls. Writes only inside the work directory or output file you name. No accounts, no API keys, no installation.
+homepage: https://github.com/arc-open-governance/Consequential-reachability
 metadata:
-  version: 0.1.0
+  version: 0.1.1
   kit: arc-examiner-kit v0.2.0 (pinned, sha256-verified at runtime)
 ---
 
@@ -22,6 +26,17 @@ was and was not proven, and helps you prepare a reproducible case. It solves
 a concrete problem first — a failing authorization test, a revoked API
 permission, a workflow that acts despite a hold — and introduces the wider
 consequential-reachability method through that evidence afterward.
+
+## Tool scope
+
+This skill uses exactly these capabilities, and nothing beyond them:
+
+- **Read** the local files you name (a case file, a schema, a local kit asset).
+- **Run** the bundled Python scripts in `scripts/` with the system `python3`. Job 1 also runs the pinned kit's `run_exam.py` from a fresh private directory under the work directory, with a 300-second timeout and a minimal environment (no inherited credentials or tokens).
+- **Write** only inside the work directory you name (`--workdir`: the downloaded asset, a new per-run kit directory, and `reproduction-report.json`) or the single output file you name for Job 2 (`--out`).
+- **Network:** one HTTPS GET, in Job 1 only, of the pinned release asset from `github.com/arc-open-governance/arc-examiner-kit`. Nothing is uploaded or posted. Pass `--asset` to avoid it.
+
+Running the kit is not sandboxed. The kit is pin-verified standard-library Python that is expected to make no network calls, but the script does not stop the operating system from letting it. Run it where that is acceptable.
 
 ## What this skill does, in order
 
@@ -67,12 +82,17 @@ The script:
   (`arc-open-governance/arc-examiner-kit`, tag `v0.2.0`) and verifies
   sha256 `aba968025892f5aa87bbdabfae2f749ead638ecb108c09bc093422f912977167`
   (24,740 bytes) before extraction; a mismatch aborts the run;
+- extracts the verified archive into a new private directory under the
+  work directory on every run, and executes only that fresh copy. A kit
+  directory that already exists is never reused;
 - runs the kit's single entry command (`python3 run_exam.py`), which
   verifies the kit's own `MANIFEST.json` (13 files) before testing;
 - reports the six original tests (12/12 controls) and the two v0.2
   adversarial tests (13/13 controls) against their frozen expectations,
   plus the run's `results_digest`, and writes `reproduction-report.json`
-  into the work directory.
+  into the work directory. A run counts as reproduced only when it exits 0
+  and a freshly written `results.json` carries the frozen results digest;
+  a missing or unreadable result is reported as a failure, never a pass.
 
 What those numbers mean: v0.2 corrects exactly two defects that an outside
 source-level audit raised against v0.1 and a governed reproduction then
